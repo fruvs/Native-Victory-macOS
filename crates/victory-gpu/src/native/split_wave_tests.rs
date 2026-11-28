@@ -64,6 +64,43 @@ fn run_io(words: &[u32], rsrc2: u32, threads: u32, flag: u32) -> Vec<u32> {
 }
 
 #[test]
+fn wave64_ballots_in_a_group_uniform_counted_loop_run_on_metal() {
+    // The first console wave votes 31, 32, 33 and 34 lanes in succession.
+    // Each later wave votes one fewer lane per iteration. This checks both
+    // halves of every wave and rules out borrowing another wave's count.
+    let words = [
+        0x3606_00bf, // v_and_b32 v3, 63, v0
+        0x2c08_0086, // v_lshrrev_b32 v4, 6, v0
+        0x4a06_0704, // v_add_nc_u32 v3, v4, v3
+        0x7e04_0280, // v_mov_b32 v2, 0
+        V_LSHLREV_V1_2_V0,
+        0xbe86_039f, // s_mov_b32 s6, 31
+        0x7d88_0606, // v_cmp_gt_u32 vcc, s6, v3
+        0xbe87_106a, // s_bcnt1_i32_b64 s7, vcc
+        0x4a04_0407, // v_add_nc_u32 v2, s7, v2
+        0x8106_8106, // s_add_i32 s6, s6, 1
+        0xbf06_a306, // s_cmp_eq_u32 s6, 35
+        0xbf84_fffa, // s_cbranch_scc0 to the compare on v3
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+        S_ENDPGM,
+    ];
+    assert_eq!(refusal(&words), None);
+    for threads in [128, 1024] {
+        let got = run_io(&words, 0, threads, 0);
+        if !got.is_empty() {
+            let expected: Vec<_> = (0..threads).map(|lane| 130 - 4 * (lane / 64)).collect();
+            assert_eq!(got, expected);
+        }
+    }
+
+    let mut varying_trip_count = words;
+    varying_trip_count[10] = 0xbf06_0406; // s_cmp_eq_u32 s6, s4
+    let refused = refusal(&varying_trip_count).expect("unproven trip count must refuse");
+    assert!(refused.contains("cross-lane operation"), "{refused}");
+}
+
+#[test]
 fn bpermute_reads_an_active_source_in_the_same_half() {
     // Only lanes 0..39 run. Byte address 124 + offset 4 wraps to local lane 0
     // (console lanes 0 and 32). Offset 36 picks local lane 8 (8 on, 40 off).

@@ -741,6 +741,13 @@ stays refused.
 
 ## Lockstep: refused one-wave compute on a 32-lane host
 
+In compute groups with several console waves, the fast path can exchange lanes
+inside a single-block loop when its unconditional preheader is reached once
+by the group and its scalar counter starts at a constant, increments by one,
+and branches back until a larger constant is reached. This gives all threads
+the same exchange count. A loop with a runtime bound still needs a separate
+proof before an exchange can use a group barrier.
+
 The fast translation runs a program as one lane does (`structure`, decision 0003): a branch on EXEC is a branch on the lane's own bit. On a 32-lane host a console wave of 64 lanes is two host waves, and a cross-lane operation reaching across them (`lower/halves.rs`) needs both at a group barrier, which lanes that went separate ways never reach together; each such shape needed its own proof, and the rest were refused ("a cross-lane operation between host waves in divergent code", "LDS shared in a wave the host splits, in divergent code" and others).
 
 In compute, `ds_bpermute_b32` reads within each 32-lane half. Address bits 6 through 2 select the source after the instruction offset is added (RDNA2 ISA §10.4.4). An EXEC-disabled source supplies zero. A split wave needs no group-shared exchange or barrier for this instruction.

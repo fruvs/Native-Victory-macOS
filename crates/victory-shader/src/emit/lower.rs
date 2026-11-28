@@ -379,7 +379,7 @@ struct Lower<'a> {
     /// the halves goes through group-shared memory (`lower/halves.rs`).
     halves: bool,
     /// With `halves`, blocks where both halves of a console wave arrive
-    /// together: [`once_blocks`], or [`wave_blocks`] in a group of one wave.
+    /// together, including group-uniform counted loops.
     once: Vec<bool>,
     /// Why the program cannot run on a 32-lane host.
     refuse: Option<Why>,
@@ -1054,6 +1054,14 @@ impl<'a> Lower<'a> {
                 }
                 if halves {
                     once = if one_wave { wave_blocks(p, x.st) } else { once_blocks(p) };
+                    if !one_wave {
+                        let uniform = (0..p.blocks.len())
+                            .map(|i| prove_counted_loop(p, &once, i).is_some())
+                            .collect::<Vec<_>>();
+                        for (ready, uniform) in once.iter_mut().zip(uniform) {
+                            *ready |= uniform;
+                        }
+                    }
                     for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st)) {
                         *o |= at_barrier;
                     }
@@ -15568,6 +15576,34 @@ pub(crate) fn once_blocks(p: &Program) -> Vec<bool> {
             !reach(b, false, None)[b] && !ends_around
         })
         .collect()
+}
+
+/// An unconditional preheader reached once, followed by a single-block loop
+/// whose counter starts at a constant, advances by one, and exits on equality
+/// with a larger constant. The induction does not depend on EXEC or lane data,
+/// so all waves reach each exchange the same number of times.
+fn prove_counted_loop(p: &Program, once: &[bool], index: usize) -> Option<()> {
+    let block = &p.blocks[index];
+    let [a, b] = *block.preds.as_slice() else { return None };
+    let (pre, entry, back) = if a == index { (b, 1, 0) } else { (a, 0, 1) };
+    if block.preds[back] != index || !once[pre] || p.blocks[pre].exit != Exit::Jump(index) {
+        return None;
+    }
+    let Exit::Branch { taken, not_taken } = block.exit else { return None };
+    let branch = block.insts.last()?;
+    if taken != index || not_taken == index || branch.name() != "s_cbranch_scc0" {
+        return None;
+    }
+    let (compare, [tested, bound]) = scalar_def(block, branch.read(Reg::Scc)?, "s_cmp_eq_u32")?;
+    let next = sgpr_operand(compare, tested)?;
+    let (increment, [from, step]) = scalar_def(block, next, "s_add_i32")?;
+    if scalar_constant(step)? != 1 {
+        return None;
+    }
+    let old = sgpr_operand(increment, from)?;
+    let phi = block.phis.iter().find(|phi| phi.value == old && phi.args.get(back) == Some(&next))?;
+    let (_, [initial]) = scalar_def(&p.blocks[pre], *phi.args.get(entry)?, "s_mov_b32")?;
+    (scalar_constant(initial)? < scalar_constant(bound)?).then_some(())
 }
 
 /// Blocks outside any cycle that hold one of the title's own `s_barrier`s. The console's barrier
