@@ -1096,6 +1096,32 @@ fn a_buffer_store_straddling_title_pages_apart_in_the_pool_writes_each_dword_whe
     check_straddling_store(&translate_root_view(&store, ResourceType::Uav), true);
 }
 
+/// Four individually mapped fragments give the GPU exactly the same page as one mapping.
+#[test]
+fn computed_addresses_read_a_page_mapped_in_four_fragments() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = shader(COMPUTED, 4);
+    prepare_computed(&f, 0x2_0000, 0x6_0000);
+    // Recreate the source as four mappings, covering the same aligned pool range.
+    let m = t.host.memory();
+    m.unmapped(VA_A as usize, 0x1_0000);
+    for offset in (0..0x1_0000).step_by(0x4000) {
+        m.mapped(VA_A as usize + offset, 0x4000, &f.info, 0x2_0000 + offset);
+    }
+    let [a, b] = halves(VA_A);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &cs, &[a, b, c, d], true);
+    check_computed(&f, 0x2_0000, 0x6_0000);
+
+    m.unmapped(VA_A as usize + 0x4000, 0x4000);
+    // The next GPU submission must see the hole. Keep the destination mapped.
+    f.put(0x6_0000 + 2040, &[0u32]);
+    dispatch(&mut t, &cs, &[a, b, c, d], true);
+    assert_eq!(f.get(0x6_0000, 64), [0; 64]);
+    assert_eq!(f.get(0x6_0000 + 2040, 1), [64]);
+}
+
 /// The table follows the title's maps: the same dispatch, the same title addresses, after the title
 /// mapped the pages somewhere else.
 #[test]

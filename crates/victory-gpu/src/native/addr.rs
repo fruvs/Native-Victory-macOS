@@ -23,8 +23,8 @@
 //!
 //! The table is rebuilt (into a new buffer: the GPU may still read the old one) when the pool table
 //! changed since it was made. shortcut: whole, not incrementally; at 64 KiB a page and 8 bytes an
-//! entry, 16 GiB of mappings is 2 MiB of words. A 64 KiB title page that is not wholly inside one
-//! mapping of one pool (mappings of 16 KiB granularity, or a pool boundary) is a null page.
+//! entry, 16 GiB of mappings is 2 MiB of words. A title page must map to one linear range in
+//! one pool. Several adjacent mappings can supply that range.
 
 use std::rc::Rc;
 use victory_backend::backend::ComputeBackend;
@@ -130,13 +130,23 @@ pub fn pair_index(first: u32, n: u32) -> u32 {
 }
 
 /// The page table, in dwords: level 1, then the null block 0, then the blocks the mappings reach.
+/// The live snapshot is ordered by title address.
 pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
     let null = pair_index(first, 0);
     let mut words = vec![0u32; LEVEL_1];
     for _ in 0..BLOCK / 2 {
         words.extend([null, 0]);
     }
-    for m in maps {
+    let mut maps = maps.iter().copied().peekable();
+    while let Some(mut m) = maps.next() {
+        // A single heap entry can address this run even if the title built it
+        // from individual 16 KiB mappings. Preserve gaps and physical breaks.
+        while let Some(next) = maps.next_if(|next| {
+            m.at + m.len == next.at && m.offset + m.len == next.offset
+                && m.pool == next.pool && m.base == next.base && m.pool_len == next.pool_len
+        }) {
+            m.len += next.len;
+        }
         let from = m.at.next_multiple_of(PAGE);
         let end = (m.at + m.len) & !(PAGE - 1);
         for page in (from..end).step_by(PAGE as usize) {
@@ -423,6 +433,27 @@ mod tests {
             assert!(u64::from(o) + 4 <= u64::from(size), "{off:#x}");
         }
         assert_eq!(pairs.keys.len(), 4);
+    }
+
+    #[test]
+    fn joins_only_a_contiguous_range_in_the_same_pool() {
+        let va = 0x6000_0000;
+        let mut maps = [
+            map(va, 0x4000, 1, 0x4_0000, 0x1_0000),
+            map(va + 0x4000, 0x8000, 1, 0x4_0000, 0x1_4000),
+            map(va + 0xc000, 0x4000, 1, 0x4_0000, 0x1_c000),
+        ];
+        let mut pairs = Pairs::default();
+        let words = build(&maps, &mut pairs, FIRST);
+        assert_eq!(resolve(&words, &pairs, va), Some((1, 0x1_0000)));
+        assert_eq!(resolve(&words, &pairs, va + PAGE - 4), Some((1, 0x1_fffc)));
+        let original = maps[1];
+        maps[1].offset += 0x10000;
+        let words = build(&maps, &mut pairs, FIRST);
+        assert_eq!(resolve(&words, &pairs, va), None);
+        maps[1] = Mapping { pool: 2, ..original };
+        let words = build(&maps, &mut pairs, FIRST);
+        assert_eq!(resolve(&words, &pairs, va), None);
     }
 
     #[test]
