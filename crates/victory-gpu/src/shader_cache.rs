@@ -18,7 +18,7 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
@@ -164,7 +164,10 @@ fn native_key(settings: &str) -> [u8; 32] {
 /// [`native_shader`] would key it), without reading or translating it.
 pub fn native_present(container: &[u8], settings: &str) -> bool {
     let Some(cache) = NATIVE.get() else { return false };
-    let converter = Translate { translate: |_: &[u8]| Err::<HostShader, String>(String::new()), ran: AtomicBool::new(false) };
+    let converter = Translate {
+        translate: |_: &[u8]| Err::<HostShader, String>(String::new()),
+        result: OnceLock::new(),
+    };
     let input = [&native_key(settings)[..], container].concat();
     cache.path_for(&victory_pipeline::CacheKey::new(&converter, &input)).is_file()
 }
@@ -334,10 +337,11 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
 }
 
 /// The cache entry's converter: the build and the container in, the
-/// encoded translation (or refusal) out. `ran` tells a miss from a hit.
+/// encoded translation (or refusal) out. Keep the result for this lookup
+/// so a disk failure after conversion cannot trigger another translation.
 struct Translate<F> {
     translate: F,
-    ran: AtomicBool,
+    result: OnceLock<Result<HostShader, String>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -349,8 +353,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         1
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        Ok(seal(encode(&(self.translate)(&input[32..]))))
+        let result = self.result.get_or_init(|| (self.translate)(&input[32..]));
+        Ok(seal(encode(result)))
     }
 }
 
@@ -363,7 +367,7 @@ fn cached(
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
-        ran: AtomicBool::new(false),
+        result: OnceLock::new(),
     };
     for _ in 0..2 {
         let path = match cache.get_or_convert(&converter, &input) {
@@ -374,7 +378,7 @@ fn cached(
             }
         };
         if let Some(shader) = crate::read_file(&path).ok().and_then(|b| decode(unseal(&b)?)) {
-            let hit = !converter.ran.load(Ordering::Relaxed);
+            let hit = converter.result.get().is_none();
             let (counter, what) = if hit {
                 (&HITS, "from the cache")
             } else {
@@ -384,11 +388,12 @@ fn cached(
             tracing::debug!(path = %path.display(), "shader {what}");
             return (shader, hit);
         }
-        tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
+        tracing::debug!(path = %path.display(), "unreadable shader cache entry; retrying cache write");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    ((converter.translate)(container), false)
+    let shader = converter.result.into_inner().unwrap_or_else(|| (converter.translate)(container));
+    (shader, false)
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
@@ -719,6 +724,38 @@ mod tests {
         assert_eq!(fails.load(Ordering::Relaxed), 2);
     }
 
+    #[test]
+    fn shader_translation_survives_a_cache_write_failure_without_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = Cache::open(&root).unwrap();
+        // Force a publication error after conversion, even when tested as root.
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, b"not a directory").unwrap();
+        let build = [7u8; 32];
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        assert_eq!(
+            cached(&cache, &build, b"success", translate),
+            (Ok(shader()), false)
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        let refusals = AtomicU64::new(0);
+        let refuse = |_: &[u8]| {
+            refusals.fetch_add(1, Ordering::Relaxed);
+            Err("unsupported".to_owned())
+        };
+        assert_eq!(
+            cached(&cache, &build, b"refusal", refuse),
+            (Err("unsupported".to_owned()), false)
+        );
+        assert_eq!(refusals.load(Ordering::Relaxed), 1);
+    }
+
     /// The key's parts: a change to any of them (the translator's sources,
     /// this file's encoding, the loop limit, the translation switches) makes
     /// another key, so no entry written before it is read.
@@ -768,7 +805,10 @@ mod tests {
         };
         let first = Cache::open(dir.path()).unwrap();
         let input = [&native_key(&settings())[..], b"container"].concat();
-        let probe = Translate { translate: |_: &[u8]| Err::<HostShader, String>(String::new()), ran: AtomicBool::new(false) };
+        let probe = Translate {
+            translate: |_: &[u8]| Err::<HostShader, String>(String::new()),
+            result: OnceLock::new(),
+        };
         let path = first.path_for(&victory_pipeline::CacheKey::new(&probe, &input));
         assert!(!path.is_file());
         assert_eq!(cached(&first, &native_key(&settings()), b"container", translate).1, false);
