@@ -1365,6 +1365,37 @@ impl ResourceBackend for Metal {
         Ok(Texture { tex, format: title_format })
     }
 
+    fn create_stencil_view(&self, depth: &Texture, mips: (usize, usize)) -> Result<Option<Texture>, String> {
+        if depth.tex.pixelFormat() != MTLPixelFormat::Depth32Float_Stencil8
+            || depth.tex.textureType() != MTLTextureType::Type2D
+        {
+            return Ok(None);
+        }
+        let (first, count) = mips;
+        let levels = depth.tex.mipmapLevelCount();
+        if count == 0 || first >= levels {
+            return Err("stencil view is past the texture's mip range".into());
+        }
+        // Metal puts the stencil in red. X32_TYPELESS_G8X24_UINT shaders read it from green.
+        let swizzle = MTLTextureSwizzleChannels {
+            red: MTLTextureSwizzle::Zero,
+            green: MTLTextureSwizzle::Red,
+            blue: MTLTextureSwizzle::Zero,
+            alpha: MTLTextureSwizzle::One,
+        };
+        // SAFETY: the source is a combined 2D depth-stencil texture, and both ranges fit.
+        let tex = unsafe {
+            depth.tex.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
+                MTLPixelFormat::X32_Stencil8,
+                MTLTextureType::Type2D,
+                NSRange::new(first, count.min(levels - first)),
+                NSRange::new(0, 1),
+                swizzle,
+            )
+        }.ok_or("Metal refused the stencil aspect view")?;
+        Ok(Some(Texture { tex, format: Format::R8Uint }))
+    }
+
     fn create_texture_over_memory(
         &self,
         buffer: &Buffer,
@@ -3795,6 +3826,10 @@ fn is_depth(f: MTLPixelFormat) -> bool {
     ]
     .contains(&f)
 }
+
+#[cfg(test)]
+#[path = "stencil_view_tests.rs"]
+mod stencil_view_tests;
 
 #[cfg(test)]
 mod transfer_tests {

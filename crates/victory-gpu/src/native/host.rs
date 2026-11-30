@@ -1489,8 +1489,20 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     }
                     return Ok(false);
                 };
-                // A depth-plane view of a depth texture that compute writes shows its twin.
-                let (twin, stale) = self.depth_twin(resource, tex, format, &view, &resources);
+                let stencil = if super::descriptors::is_stencil_srv(&view)
+                    && let Some((first, count)) = mips && count != 0
+                {
+                    self.backend.create_stencil_view(tex, (first as usize, count as usize))?
+                } else {
+                    None
+                };
+                // A stencil view stays on the original allocation. A depth-plane view of a
+                // depth texture that compute writes can instead show its color twin.
+                let (twin, stale) = if stencil.is_some() {
+                    (None, Vec::new())
+                } else {
+                    self.depth_twin(resource, tex, format, &view, &resources)
+                };
                 remirror = stale;
                 let (tex, format) = match &twin {
                     Some((t, f)) => (t, Some(*f)),
@@ -1499,8 +1511,11 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
                     self.unordered.borrow_mut().insert(resource);
                 }
-                match (mips, format) {
-                    (Some((first, count)), Some(format)) if count > 0 => {
+                match (stencil.as_ref(), mips, format) {
+                    (Some(stencil), _, _) => {
+                        self.backend.write_texture(&heap.heap, index, stencil, min_lod);
+                    }
+                    (None, Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
                         let mips = super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips);
                         let v = self.backend.create_texture_view(

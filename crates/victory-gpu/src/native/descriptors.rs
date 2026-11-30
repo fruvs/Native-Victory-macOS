@@ -71,6 +71,33 @@ fn buffer_view(
 }
 
 /// The DXGI formats of textures the native host knows.
+/// A 2D SRV that names the stencil plane of a depth-stencil texture.
+pub(super) fn is_stencil_srv(view: &View) -> bool {
+    let words = match view {
+        View::Shader(_, Some(d)) => &d[..],
+        View::Placed(false, _, d) => &d[..],
+        _ => return false,
+    };
+    // X32_TYPELESS_G8X24_UINT, including native format 120.
+    words[1] == TEXTURE_2D && crate::resource::pc_format(words[0]) == 22
+}
+
+#[test]
+fn recognizes_2d_stencil_resource_views() {
+    let mut object = [0; 10];
+    object[0] = 22;
+    object[1] = TEXTURE_2D;
+    let mut placed = [0; 16];
+    placed[0] = 120;
+    placed[1] = TEXTURE_2D;
+    assert!(is_stencil_srv(&View::Shader(1, Some(object))));
+    assert!(is_stencil_srv(&View::Placed(false, [0; 14], placed)));
+    assert!(!is_stencil_srv(&View::Unordered(1, 0, Some(object))));
+    assert!(!is_stencil_srv(&View::Placed(true, [0; 14], placed)));
+    object[0] = 21;
+    assert!(!is_stencil_srv(&View::Shader(1, Some(object))));
+}
+
 pub fn format(dxgi: u32) -> Option<Format> {
     Some(match crate::resource::pc_format(dxgi) {
         28 | 27 => Format::Rgba8Unorm,

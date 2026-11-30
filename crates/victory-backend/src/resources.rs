@@ -288,6 +288,14 @@ pub trait ResourceBackend: ComputeBackend {
         tex: &Self::Texture,
         view: &ViewDesc,
     ) -> Result<Self::Texture, String>;
+    /// A read-only stencil aspect view with the stencil bits in the green channel.
+    fn create_stencil_view(
+        &self,
+        _tex: &Self::Texture,
+        _mips: (usize, usize),
+    ) -> Result<Option<Self::Texture>, String> {
+        Ok(None)
+    }
     /// A 2D, single-mip texture whose texels are the title memory at `title` (zero copy): no upload,
     /// CPU and GPU see the same bytes. `title` and `row_pitch` must be multiples of `linear_alignment`.
     fn create_texture_over_memory(
